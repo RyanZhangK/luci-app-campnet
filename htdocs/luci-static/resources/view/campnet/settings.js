@@ -140,7 +140,7 @@ return view.extend({
 		/* 待提交的帐密。凭据不在 uci 里，但和 uci 变更同一个提交点落盘，
 		 * 这样全页只有一种提交语义（原来的版本是"帐密点了立刻生效、
 		 * 表单要保存、表格在弹窗里保存"三种混在一起）。 */
-		self.credWrites = {};	/* sid -> {username, password} */
+		self.credWrites = Object.create(null);	/* sid -> {username, password} */
 		self.credDeletes = [];	/* [sid] */
 
 		function acctRuntime(sid) {
@@ -172,7 +172,7 @@ return view.extend({
 			if (!accounts.length) {
 				acctBody.appendChild(E('tr', { 'class': 'tr' }, [
 					E('td', { 'class': 'td', 'colspan': '5' }, [
-						E('em', {}, [ _('还没有账号 —— 在下面的输入框里起个名字（如 main）再点「添加」。') ])
+						E('em', {}, [ _('还没有账号 —— 点击下方「添加账号」。') ])
 					])
 				]));
 				return;
@@ -180,7 +180,13 @@ return view.extend({
 
 			accounts.forEach(function (a) {
 				var sid = a['.name'];
-				var n = linesOf(sid).length;
+				var owned = linesOf(sid);
+				var active = (st.lines || []).filter(function(l) {
+					return l.enabled && l.account === sid && l.status === 'authenticated';
+				}).length;
+				var names = owned.map(l => l['.name']).join('、') || '未绑定';
+				var addLineBtn=E('button',{type:'button',class:'cbi-button'},['添加线路']);
+				addLineBtn.addEventListener('click',()=>openLine('',true,sid));
 
 				var enabled = E('input', {
 					'type': 'checkbox', 'checked': (a.enabled !== '0') ? 'checked' : null
@@ -189,7 +195,7 @@ return view.extend({
 					uci.set('campnet', sid, 'enabled', enabled.checked ? '1' : '0');
 				});
 
-				var credBtn = E('button', { 'class': 'cbi-button cbi-button-edit' }, [ _('帐密') ]);
+				var credBtn = E('button', { 'class': 'cbi-button cbi-button-edit' }, [ _('登录信息') ]);
 				credBtn.addEventListener('click', function (ev) {
 					ev.preventDefault();
 					openCred(sid);
@@ -204,17 +210,19 @@ return view.extend({
 				acctBody.appendChild(E('tr', { 'class': 'tr' }, [
 					E('td', { 'class': 'td' }, [ sid ]),
 					E('td', { 'class': 'td' }, [ enabled ]),
-					E('td', { 'class': 'td' }, [ String(n) ]),
+					E('td', { 'class': 'td' }, [ names, E('br'), E('small',{},['已认证 '+active+' / 2']) ]),
 					E('td', { 'class': 'td' }, [ credState(sid) ]),
-					E('td', { 'class': 'td cbi-section-actions' }, [ credBtn, ' ', delBtn ])
+					E('td', { 'class': 'td cbi-section-actions' }, [ credBtn, ' ', addLineBtn, ' ', delBtn ])
 				]));
 			});
 		}
 
-		function openCred(sid) {
+		function openCred(sid,create) {
+			var newName=E('input',{type:'text',class:'cbi-input-text',style:W,
+				placeholder:'例如 main2',autocomplete:'off'});
 			var rt = acctRuntime(sid);
 			var configured = !!(rt && rt.has_credential);
-			var known = (rt && rt.username) || '';
+			var known = self.credWrites[sid]?.username || (rt && rt.username) || '';
 
 			var userIn = E('input', {
 				'type': 'text', 'class': 'cbi-input-text', 'style': W,
@@ -252,7 +260,12 @@ return view.extend({
 				  descr: _('密码只存在路由器本地（/etc/campnet/.config，0600），不写入 uci、不会上传。') }
 			];
 
-			common.formModal(_('帐密') + ' — ' + sid, rows, _('确定'), function () {
+			if(create)rows.unshift({label:'账号名称',node:newName,descr:'内部标识，用字母、数字或下划线。不同线路可以选用同一账号。'});
+			common.formModal(create?'添加账号':_('编辑账号') + ' · ' + sid, rows, _('确定'), function () {
+				if(create){
+					sid=newName.value.trim();
+					if(!validName(sid))return false;
+				}
 				var u = userIn.value.trim(), p = passIn.value;
 				if (!u) { notify(_('用户名不能为空'), 'warning'); return false; }
 				if (!p) {
@@ -261,6 +274,11 @@ return view.extend({
 					if (configured && u === known) { notify(_('未做任何修改')); return true; }
 					notify(_('请输入密码'), 'warning');
 					return false;
+				}
+				if(create){
+					uci.add('campnet','account',sid);
+					uci.set('campnet',sid,'enabled','1');
+					renderLines();
 				}
 				self.credWrites[sid] = { username: u, password: p };
 				/* 之前排过删除的，现在又要写回来 */
@@ -302,26 +320,16 @@ return view.extend({
 			});
 		}
 
-		var acctNameIn = E('input', {
-			'type': 'text', 'class': 'cbi-input-text', 'style': 'width:auto',
-			'placeholder': _('新账号名（如 acc2）')
-		});
-		var acctAddBtn = E('button', { 'class': 'cbi-button cbi-button-add' }, [ _('添加') ]);
-		acctAddBtn.addEventListener('click', function (ev) {
-			ev.preventDefault();
-			var name = acctNameIn.value.trim();
-			if (!name) { notify(_('请先填写账号名'), 'warning'); return; }
-			if (uci.get('campnet', name) != null) {
-				notify(_('名字「%s」已被占用（账号与线路共用一个命名空间）').format(name), 'warning');
-				return;
+		function validName(sid) {
+			if (!/^[A-Za-z0-9_]{1,32}$/.test(sid) || sid in Object.prototype || sid==='all') {
+				notify('名称须为 1 至 32 个字母、数字或下划线，不能用保留字。','warning');return false;
 			}
-			uci.add('campnet', 'account', name);
-			uci.set('campnet', name, 'enabled', '1');
-			acctNameIn.value = '';
-			renderAccounts();
-			renderLines();
-			notify(_('已添加账号 %s —— 请点该行的「帐密」填写学号与密码').format(name));
-		});
+			if (uci.get('campnet',sid)!=null){
+				notify('该名称已被账号或线路使用。','warning');return false;
+			}
+			return true;
+		}
+		var acctAddBtn=E('button',{type:'button',class:'cbi-button cbi-button-add',click:()=>openCred('',true)},['添加账号']);
 
 		/* ================= 线路 ================= */
 		var lineBody = E('tbody');
@@ -347,6 +355,9 @@ return view.extend({
 					'type': 'checkbox', 'checked': (l.enabled !== '0') ? 'checked' : null
 				});
 				enabled.addEventListener('change', function () {
+					if(enabled.checked && linesOf(l.account).filter(x=>x['.name']!==sid && x.enabled!=='0').length>=2){
+						notify('此账号已有两条启用线路，同时认证可能超出登录上限。','warning');
+					}
 					uci.set('campnet', sid, 'enabled', enabled.checked ? '1' : '0');
 				});
 
@@ -391,7 +402,8 @@ return view.extend({
 		}
 
 		/* <sid> 为空 = 新建；isNew 时字段用默认值 */
-		function openLine(sid, isNew) {
+		function openLine(sid, isNew, owner) {
+			var newName=E('input',{type:'text',class:'cbi-input-text',style:W,placeholder:'例如 line2'});
 			var accounts = accountsSec();
 			if (!accounts.length) {
 				notify(_('请先到「账号」页签创建一个账号 —— 每条线路都必须归属一个账号'), 'warning');
@@ -408,7 +420,7 @@ return view.extend({
 				accounts.map(function (a) {
 					var name = a['.name'];
 					return E('option', {
-						'value': name, 'selected': (name === get('account', '')) ? 'selected' : null
+						'value': name, 'selected': (name === get('account', owner || '')) ? 'selected' : null
 					}, [ name ]);
 				}));
 
@@ -434,10 +446,12 @@ return view.extend({
 
 			/* 类型决定哪些字段有意义 —— 渐进披露，而不是把 8 个字段
 			 * 一股脑摊在用户面前（其中一半与当前类型无关）。 */
+			var autoAuth=E('input',{type:'checkbox',checked:get('auto_auth','1')==='1'?'checked':null});
+			var enableLine=E('input',{type:'checkbox',checked:get('enabled','1')==='1'?'checked':null});
 			var rowIface = rowEl(_('网络接口'), _('类型为 wan 时生效。'), ifaceIn);
 			var rowMac = rowEl(_('macvlan MAC'), null, macIn);
-			var rowMetric = rowEl(_('mwan3 metric'),
-				_('要带宽叠加，各线路必须填**同一个值**；不同值只会做故障切换。'), metricIn);
+			var rowMetric = rowEl(_('分流优先级'),
+				_('相同优先级按权重分配，数值越小越优先。'), metricIn);
 			var rowWeight = rowEl(_('mwan3 权重'), _('metric 相同时的流量配比。'), weightIn);
 			var rowRmetric = rowEl(_('默认路由 metric'), _('须大于主 wan 的 0，避免抢走默认路由。'),
 				rmetricIn);
@@ -445,7 +459,7 @@ return view.extend({
 			function syncType() {
 				var isWan = typeSel.value === 'wan';
 				rowIface.style.display = isWan ? '' : 'none';
-				[ rowMac, rowMetric, rowWeight, rowRmetric ].forEach(function (r) {
+				[ rowMac, rowRmetric ].forEach(function (r) {
 					r.style.display = isWan ? 'none' : '';
 				});
 			}
@@ -453,44 +467,56 @@ return view.extend({
 			syncType();
 
 			var body = E('div', { 'class': 'cbi-section' }, [
-				rowEl(_('归属账号'), _('这条线路用哪个账号上网。一个账号可以有多条线路。'), accSel),
+				rowEl('启用线路','停用会退出线路编排，账号配置仍保留。',enableLine),
+				rowEl('归属账号','一个账号可同时登录两条线路。',accSel),
+				rowEl('自动保活','关闭后继续探测，需手动提交登录。',autoAuth),
 				rowEl(_('类型'), _('要带宽叠加就用 macvlan（独立设备 + 独立 MAC）。'), typeSel),
-				rowIface, rowMac, rowMetric, rowWeight, rowRmetric,
-				rowEl(_('短名'), null, ifbaseIn)
+				rowIface,
+				E('details', {style:'padding:12px'}, [
+					E('summary',{style:'cursor:pointer'},['高级设置']),
+					rowMac,rowMetric,rowWeight,rowRmetric,rowEl(_('短名'),null,ifbaseIn)
+				])
 			]);
 
+			if(isNew)body.prepend(rowEl('线路名称','使用唯一的字母、数字或下划线标识。',newName));
 			var ok = E('button', { 'class': 'cbi-button cbi-button-positive important' },
 				[ isNew ? _('创建') : _('确定') ]);
 			ok.addEventListener('click', function (ev) {
 				ev.preventDefault();
 
-				var metric = parseInt(metricIn.value, 10);
-				var weight = parseInt(weightIn.value, 10);
-				var rmetric = parseInt(rmetricIn.value, 10);
-				if (typeSel.value === 'macvlan' &&
-					(isNaN(metric) || isNaN(weight) || isNaN(rmetric))) {
-					notify(_('metric / 权重 / 默认路由 metric 都必须是数字'), 'warning');
+				if(isNew){sid=newName.value.trim();if(!validName(sid))return;}
+				var metric = Number(metricIn.value);
+				var weight = Number(weightIn.value);
+				var rmetric = Number(rmetricIn.value);
+				if(!Number.isInteger(metric)||metric<1||metric>256||!Number.isInteger(weight)||weight<1||weight>1000||
+					(typeSel.value==='macvlan'&&(!Number.isInteger(rmetric)||rmetric<1))) {
+					notify(_('请检查高级设置，优先级为 1–256，权重为 1–1000，路由 metric 为正整数。'), 'warning');
 					return;
 				}
 
+				if(enableLine.checked && linesOf(accSel.value).filter(x=>x['.name']!==sid && x.enabled!=='0').length>=2){
+					notify('此账号已有两条启用线路，同时认证可能超出登录上限。','warning');
+				}
 				if (isNew) {
 					uci.add('campnet', 'line', sid);
 					uci.set('campnet', sid, 'enabled', '1');
 				}
+				uci.set('campnet',sid,'enabled',enableLine.checked?'1':'0');
+				uci.set('campnet',sid,'auto_auth',autoAuth.checked?'1':'0');
 				uci.set('campnet', sid, 'account', accSel.value);
 				uci.set('campnet', sid, 'type', typeSel.value);
 				if (typeSel.value === 'wan') {
 					uci.set('campnet', sid, 'iface', ifaceIn.value.trim() || 'wan');
 					/* 切回 wan 后这些字段没有意义，留着会让人以为还在生效 */
-					[ 'macaddr', 'metric', 'weight', 'route_metric' ].forEach(function (o) {
+					[ 'macaddr', 'route_metric' ].forEach(function (o) {
 						uci.unset('campnet', sid, o);
 					});
 				} else {
 					if (macIn.value.trim()) uci.set('campnet', sid, 'macaddr', macIn.value.trim());
-					uci.set('campnet', sid, 'metric', String(metric));
-					uci.set('campnet', sid, 'weight', String(weight));
 					uci.set('campnet', sid, 'route_metric', String(rmetric));
 				}
+				uci.set('campnet', sid, 'metric', String(metric));
+				uci.set('campnet', sid, 'weight', String(weight));
 				if (ifbaseIn.value.trim()) uci.set('campnet', sid, 'ifbase', ifbaseIn.value.trim());
 
 				ui.hideModal();
@@ -499,7 +525,7 @@ return view.extend({
 				if (isNew) notify(_('已创建线路 %s，点页面底部「保存并应用」后生效').format(sid));
 			});
 
-			ui.showModal(isNew ? _('新建线路') + ' — ' + sid : _('编辑线路') + ' — ' + sid, [
+			ui.showModal(isNew ? _('添加线路') : _('编辑线路') + ' — ' + sid, [
 				body,
 				E('div', { 'class': 'right' }, [
 					E('button', { 'class': 'cbi-button', 'click': ui.hideModal }, [ _('取消') ]),
@@ -508,22 +534,7 @@ return view.extend({
 			]);
 		}
 
-		var lineNameIn = E('input', {
-			'type': 'text', 'class': 'cbi-input-text', 'style': 'width:auto',
-			'placeholder': _('新线路名（如 line2）')
-		});
-		var lineAddBtn = E('button', { 'class': 'cbi-button cbi-button-add' }, [ _('添加') ]);
-		lineAddBtn.addEventListener('click', function (ev) {
-			ev.preventDefault();
-			var name = lineNameIn.value.trim();
-			if (!name) { notify(_('请先填写线路名'), 'warning'); return; }
-			if (uci.get('campnet', name) != null) {
-				notify(_('名字「%s」已被占用（账号与线路共用一个命名空间）').format(name), 'warning');
-				return;
-			}
-			lineNameIn.value = '';
-			openLine(name, true);
-		});
+		var lineAddBtn=E('button',{type:'button',class:'cbi-button cbi-button-add',click:()=>openLine('',true)},['添加线路']);
 
 		/* ================= 认证参数 ================= */
 		var advBox = E('div', { 'style': 'margin-top:8px' });
@@ -566,9 +577,9 @@ return view.extend({
 
 		clear(advBox);
 		[
-			rowEl(_('探测 IP'), _('空格分隔，用于线路健康检查与外网连通判定。'),
-				textOpt('track_ips', { def: '223.5.5.5 119.29.29.29', rmempty: true })),
-			rowEl(_('在线探针'), _('返回 204 视为已认证。'),
+			rowEl(_('探测 IP'), _('空格分隔。首个 IPv4 地址用于延迟采样，保留已有 mwan3 跟踪目标。'),
+				textOpt('track_ip', { def: '1.1.1.1 1.0.0.1', rmempty: true })),
+			rowEl(_('在线探针'), _('HTTP 204 表示外网可达，门户认证另行判断。'),
 				textOpt('probe_url', { def: 'http://connect.rom.miui.com/generate_204' })),
 			rowEl(_('上行基础设备'), _('auto = 取类型为 wan 的线路的接口。'),
 				textOpt('uplink', { def: 'auto' })),
@@ -642,27 +653,29 @@ return view.extend({
 		renderAccounts();
 		renderLines();
 
-		var acctPane = E('div', { 'data-tab': 'account', 'data-tab-title': _('账号'), 'data-tab-active': 'true' }, [
-			sectionEl(_('账号'), _('账号 = 身份（学号 / 密码）。线路 = 一次独立认证会话，必须归属一个账号。'), [
+		var deep = window.location.hash.slice(1);
+		var wantLine = deep==='lines'||deep==='new-line'||deep.startsWith('line/');
+		var acctPane = E('div', { 'data-tab': 'account', 'data-tab-title': _('账号'), 'data-tab-active': wantLine?'false':'true' }, [
+			sectionEl(_('账号'), _('同一个账号可以同时登录两条线路。修改登录信息会影响该账号绑定的所有线路。'), [
 				E('table', { 'class': 'table cbi-section-table' }, [
 					E('thead', { 'class': 'thead' }, [
 						E('tr', { 'class': 'tr table-titles' }, [
 							E('th', { 'class': 'th' }, [ _('账号') ]),
 							E('th', { 'class': 'th' }, [ _('启用') ]),
-							E('th', { 'class': 'th' }, [ _('线路数') ]),
-							E('th', { 'class': 'th' }, [ _('帐密') ]),
+							E('th', { 'class': 'th' }, [ _('绑定线路 / 本机登录数') ]),
+							E('th', { 'class': 'th' }, [ _('登录信息') ]),
 							E('th', { 'class': 'th cbi-section-actions' }, [ _('操作') ])
 						])
 					]),
 					acctBody
 				]),
-				E('div', { 'class': 'cbi-section-create' }, [ acctNameIn, ' ', acctAddBtn ])
+				E('div', { 'class': 'cbi-section-create' }, [ acctAddBtn ])
 			])
 		]);
 
-		var linePane = E('div', { 'data-tab': 'line', 'data-tab-title': _('线路') }, [
+		var linePane = E('div', { 'data-tab': 'line', 'data-tab-title': _('线路绑定'), 'data-tab-active':wantLine?'true':'false' }, [
 			sectionEl(_('线路'),
-				_('一条线路 = 一次独立认证。要带宽叠加就多加几条 macvlan 线路，并入同一账号，且 metric 填同一个值。'), [
+				_('每条线路独立认证。新增线路可复用已有账号，多拨时请选择独立 macvlan 接口。'), [
 				E('table', { 'class': 'table cbi-section-table' }, [
 					E('thead', { 'class': 'thead' }, [
 						E('tr', { 'class': 'tr table-titles' }, [
@@ -675,7 +688,7 @@ return view.extend({
 					]),
 					lineBody
 				]),
-				E('div', { 'class': 'cbi-section-create' }, [ lineNameIn, ' ', lineAddBtn ])
+				E('div', { 'class': 'cbi-section-create' }, [ lineAddBtn ])
 			])
 		]);
 
@@ -688,7 +701,7 @@ return view.extend({
 		var root = E('div', { 'class': 'cbi-map' }, [
 			E('h2', {}, [ _('校园网认证') ]),
 			E('div', { 'class': 'cbi-map-descr' }, [
-				_('账号 = 身份；线路 = 一次独立认证会话。')
+				_('账号与线路可分别管理，修改后请保存并应用。')
 			]),
 			group,
 			E('div', { 'class': 'cbi-section-descr' }, [
@@ -700,6 +713,15 @@ return view.extend({
 		 * group 前面插 <ul class="cbi-tabmenu">，所以 group.parentNode 不能为空。
 		 * group 已经挂在 root 下面了，这里直接调即可（form.js 也是这么做的）。 */
 		ui.tabs.initTabGroup(group.childNodes);
+		if(deep) window.requestAnimationFrame(function(){
+			if(deep==='new-account')openCred('',true);
+			else if(deep==='new-line')openLine('',true);
+			else if(deep.startsWith('line/')){
+				var sid=decodeURIComponent(deep.slice(5));
+				if(linesSec().some(l=>l['.name']===sid))openLine(sid,false);
+			}
+			if(deep==='new-account'||wantLine)history.replaceState(null,'',location.pathname+location.search);
+		});
 
 		return root;
 	},
@@ -741,7 +763,7 @@ return view.extend({
 		return chain.then(function () {
 			return uci.save();
 		}).then(function () {
-			self.credWrites = {};
+			self.credWrites = Object.create(null);
 			self.credDeletes = [];
 		});
 	},

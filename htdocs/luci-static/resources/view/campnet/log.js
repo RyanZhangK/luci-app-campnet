@@ -1,5 +1,6 @@
 'use strict';
 'require view';
+'require ui';
 'require view.campnet.common as common';
 
 var COUNTS = [ 100, 200, 300, 800 ];
@@ -28,7 +29,7 @@ return view.extend({
 		 * 任何一个失败都不该让整页变成错误 —— 日志失败时要看得见原因，
 		 * 而线路列表失败只影响一个下拉。 */
 		return Promise.all([
-			common.getLog(200, '', '').then(function (r) { return r || {}; })
+			common.getLog(200, '', decodeURIComponent(location.hash.slice(1))).then(function (r) { return r || {}; })
 				.catch(function (e) { return { error: (e && e.message) || String(e) }; }),
 			common.getStatus().then(function (r) { return r || {}; })
 				.catch(function () { return {}; })
@@ -47,7 +48,7 @@ return view.extend({
 		var lines = st.lines || [];
 		var raw = logData.log || '';
 		var lastError = null;
-		var busy = false;
+		var busy = false, queued=false;
 		var stopPoll = null;
 
 		var pre = E('pre', { 'id': 'campnet-log-body', 'style': PRE_STYLE });
@@ -74,6 +75,22 @@ return view.extend({
 					return E('option', { 'value': l.id }, [ _('线路') + ': ' + l.id ]);
 				})));
 
+		lineSel.value = decodeURIComponent(location.hash.slice(1));
+		if(lineSel.selectedIndex<0)lineSel.selectedIndex=0;
+		var copyBtn = E('button',{type:'button',class:'cbi-button'},['复制脱敏日志']);
+		copyBtn.addEventListener('click',async function(){
+			const text=common.redact(pre.textContent);
+			try {
+				await navigator.clipboard.writeText(text);
+				ui.addNotification(null,E('p',{},['已复制脱敏日志']),'info');
+			} catch(e) {
+				const area = E('textarea',{readonly:true,rows:10,style:'width:100%'});
+				area.value=text;
+				ui.showModal('脱敏日志',[area,E('div',{class:'right'},[
+					E('button',{class:'cbi-button',click:ui.hideModal},['关闭'])])]);
+				area.select();
+			}
+		});
 		var refreshBtn = E('button', { 'class': 'cbi-button cbi-button-apply' }, [ _('刷新') ]);
 		var autoChk = E('input', { 'type': 'checkbox', 'id': 'campnet-log-auto' });
 
@@ -91,7 +108,12 @@ return view.extend({
 				 * 最旧的一行，自动刷新还会把滚动位置反复弹回顶部。 */
 				var arr = text.split('\n').filter(function (l) { return l !== ''; });
 				arr.reverse();
-				pre.textContent = arr.join('\n');
+				pre.replaceChildren();
+				arr.forEach(function(line) {
+					const style = line.includes('[ERROR]')?'color:var(--danger,#bc4949);font-weight:600':
+						line.includes('[WARN]')?'color:var(--warning,#b16b15)':'';
+					pre.appendChild(E('span',{style:style},[line+'\n']));
+				});
 			}
 
 			var lv = val(levelSel), ln = val(lineSel);
@@ -107,7 +129,7 @@ return view.extend({
 		}
 
 		function fetchLog() {
-			if (busy) return Promise.resolve();
+			if (busy) { queued=true; return Promise.resolve(); }
 			busy = true;
 			refreshBtn.disabled = true;
 			refreshBtn.textContent = _('刷新中…');
@@ -119,6 +141,7 @@ return view.extend({
 					lastError = (e && e.message) || String(e);
 				}).then(function () {
 					busy = false;
+					if(queued){ queued=false; return fetchLog(); }
 					refreshBtn.disabled = false;
 					refreshBtn.textContent = _('刷新');
 					applyContent();
@@ -144,7 +167,7 @@ return view.extend({
 			E('div', { 'style': 'margin:0 0 6px 0' }, [
 				countSel, ' ', levelSel, ' ', lineSel, ' ',
 				E('label', { 'style': 'margin:0 8px' }, [ autoChk, ' ', _('自动刷新') ]),
-				refreshBtn
+				refreshBtn, ' ', copyBtn
 			]),
 			captionEl,
 			pre,

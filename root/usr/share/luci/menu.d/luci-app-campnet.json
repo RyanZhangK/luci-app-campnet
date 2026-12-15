@@ -6,11 +6,13 @@
 			"type": "firstchild"
 		},
 		"depends": {
-			"acl": [ "luci-app-campnet" ]
+			"acl": [
+				"luci-app-campnet"
+			]
 		}
 	},
 	"admin/services/campnet/overview": {
-		"title": "状态",
+		"title": "线路总览",
 		"order": 1,
 		"action": {
 			"type": "view",
@@ -18,7 +20,7 @@
 		}
 	},
 	"admin/services/campnet/settings": {
-		"title": "设置",
+		"title": "账号管理",
 		"order": 2,
 		"action": {
 			"type": "view",
@@ -26,11 +28,19 @@
 		}
 	},
 	"admin/services/campnet/log": {
-		"title": "日志",
-		"order": 3,
+		"title": "运行日志",
+		"order": 4,
 		"action": {
 			"type": "view",
 			"path": "campnet/log"
+		}
+	},
+	"admin/services/campnet/balance": {
+		"title": "负载均衡",
+		"order": 3,
+		"action": {
+			"type": "view",
+			"path": "campnet/balance"
 		}
 	}
 }

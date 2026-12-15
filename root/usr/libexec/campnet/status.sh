@@ -51,6 +51,38 @@ text_status() {
 	tail -n 5 "$CAMP_LOG" 2>/dev/null | sed 's/^/  /' || true
 }
 
+# 实际分流取自 mwan3 生成的规则。没有此策略时不假定线路参与均衡。
+policy_members() {
+	iptables -t mangle -S mwan3_policy_campnet_bal 2>/dev/null |
+		awk -F'"' '/--comment/ {split($2,a," "); if (a[2]+0>0) {w[a[1]]=a[2]; total+=a[2]}}
+			END {for (i in w) print i,100*w[i]/total}'
+}
+
+line_metrics() {
+	local id="$1" iface="$2" dev="$3" pct file stamp values
+	pct=$(printf '%s\n' "$members" | awk -v iface="$iface" '$1==iface{print $2;exit}')
+	json_add_string share "${pct:-}"
+	json_add_int metric "$(uciqn "campnet.$id.metric" 10)"
+	json_add_int weight "$(uciqn "campnet.$id.weight" 10)"
+	json_add_string checked "$(state_read "$id" ts)"
+	file="$CAMP_STATE_DIR/$id.metrics"
+	[ -s "$file" ] || return 0
+	read -r stamp _ < /proc/uptime
+	values=$(awk -v dev="$dev" -v now="${stamp%.*}" -v max="$((S_CHECK_INTERVAL*2+15))" '
+		$2==dev && $1>=now-3600 && NF==6 {
+			if(!n++){first=$1; rx=$3; tx=$4}
+			last=$1; bytes=($3-rx)+($4-tx); rtt=$5; host=$6
+		}
+		END {if(n && now-last<=max && now>=last && bytes>=0)
+			printf "%s %s %d %.0f", rtt, host, last-first, bytes}' "$file")
+	[ -n "$values" ] || return 0
+	set -- $values
+	json_add_string rtt "$1"
+	json_add_string target "$2"
+	json_add_int span "$3"
+	json_add_string bytes "$4"
+}
+
 json_status() {
 	local HAVE_JSHN=0
 	if [ -f /usr/share/libubox/jshn.sh ]; then
@@ -84,6 +116,8 @@ json_status() {
 	# total/online 只统计**启用**的线路：停用是用户有意关掉的，
 	# 把它算进分母会让状态页横幅永远显示"未全部在线" —— 一个假警报。
 	# 停用的线路仍会出现在 lines[] 里（表格上标「已停用」），只是不计入分母。
+	local members
+	members=$(policy_members)
 	local authenticated=0 internet online=0 total=0 nall=0 en
 	json_add_array "lines"
 	for l in $(camp_line_ids); do
@@ -112,6 +146,7 @@ json_status() {
 			json_add_string "mac" "${mac:-}"
 			json_add_string "status" "$st"
 			json_add_string "internet" "$internet"
+			line_metrics "$l" "$iface" "$dev"
 			json_add_string "last_ok" "$(state_read "$l" last_ok)"
 			json_add_string "msg" "$(sanitize_msg "${msg:-}")"
 			# 门户回传的实名信息（可能为空，UI 需降级显示）

@@ -8,6 +8,9 @@
 					"getLog",
 					"test",
 					"checkUpdate"
+				],
+				"luci": [
+					"getRealtimeStats"
 				]
 			},
 			"uci": [

@@ -266,7 +266,17 @@ function poll(fn, ms, root) {
  * 返回 `{...}` 会在页面加载阶段直接抛
  * `TypeError: "view.campnet.common" factory yields invalid constructor`，
  * 三个页面全挂。form.js / uci.js / ui.js 都是这个形状，照抄即可。 */
+function redact(text) {
+	return String(text)
+		.replace(/(https?:\/\/[^\s?]+)\?\S+/gi,'$1?***')
+		.replace(/((?:username|userId|password|queryString|cookie|distoken|token)\s*[=:]\s*)[^&\s]+/gi,'$1***')
+		.replace(/(?:[0-9a-f]{2}:){5}[0-9a-f]{2}/gi,'[MAC]')
+		.replace(/\b(?:\d{1,3}\.){3}\d{1,3}\b/g,'[IP]')
+		.replace(/\d{7,}/g,'***');
+}
+
 return baseclass.extend({
+	redact: redact,
 	getStatus: getStatus,
 	getLog: getLog,
 	setSecret: setSecret,

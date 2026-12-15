@@ -13,6 +13,8 @@ CAMP_LIB=/usr/libexec/campnet/lib.sh
 . "$(dirname "$0")/ruijie.sh"
 . "$(dirname "$0")/eportal.sh"
 
+. "$(dirname "$0")/metrics.sh"
+
 LINE=""
 INTERVAL=""
 
@@ -107,8 +109,21 @@ while :; do
 	dev=$(line_dev "$LINE")
 	sync_bound_route "$dev" "$(dev_ip "$dev")"
 	INTERNET=unknown
-	run_login "$LINE" --keeper
+	if [ "$(line_opt "$LINE" auto_auth)" = 0 ]; then
+		# 手动模式仅更新显示状态。与 CLI 手动认证共用同一把线路锁。
+		if lock_get "login-$LINE"; then
+			LOGIN_OWNER=1
+			secret_read "$acc"
+			assess_line "$dev"
+			save_health "$LINE" "$dev" "$acc"
+			lock_release "login-$LINE"
+			LOGIN_OWNER=0
+		fi
+	else
+		run_login "$LINE" --keeper
+	fi
 	reconcile_member "$dev" "$(dev_ip "$dev")"
+	sample_metrics "$LINE" "$dev"
 
 	nap "${INTERVAL:-$S_CHECK_INTERVAL}"
 done
