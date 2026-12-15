@@ -18,7 +18,7 @@
 _eportal_query_string() {
 	local dev="$1" resp qs
 	# 1) 权威来源：被劫持的外部明文 HTTP 响应
-	resp=$(harvest_portal_response "$dev")
+	if [ "$#" -ge 2 ]; then resp=$2; else resp=$(harvest_portal_response "$dev"); fi
 	qs=$(printf '%s' "$resp" | tr -d '\r' \
 		| grep -o "eportal/index\.jsp?[^'\"]*" | head -1 | sed 's#^.*index\.jsp?##')
 	[ -n "$qs" ] && { printf '%s' "$qs"; return 0; }
@@ -37,7 +37,7 @@ auth_eportal() {
 	[ -n "$_ip" ] || { log ERROR "线路[${LINE:-$ACCOUNT}]（账号[$ACCOUNT]） 接口 $dev 无 IPv4，无法认证"; return 1; }
 
 	log INFO "线路[${LINE:-$ACCOUNT}]（账号[$ACCOUNT]） eportal 模式登录 (gateway=$S_GATEWAY dev=$dev)"
-	qs=$(_eportal_query_string "$dev")
+	qs=${LOGIN_QS:-$(_eportal_query_string "$dev")}
 	if [ -z "$qs" ]; then
 		# 已在线时门户不再劫持，天然抓不到 queryString —— 这是成功态而非错误。
 		if verify_internet "$dev"; then
@@ -101,13 +101,20 @@ _pj() { # <json> <字段>
 # 输出 state 文件用的 key=value（无换行），取不到返回 1。
 # 只有 eportal 系门户提供；axe/webauth.do 系没有这个接口。
 # ------------------------------------------------------------
-portal_info() {
-	local dev="$1" body
-	body=$(curl -s -m 8 --interface "$dev" --noproxy '*' \
-		"http://$S_GATEWAY/eportal/InterFace.do?method=getOnlineUserInfo" 2>/dev/null)
-	[ -n "$body" ] || return 1
-	case "$body" in *'"result":"success"'*) ;; *) return 1 ;; esac
+portal_query() {
+	curl -fsS --connect-timeout 3 -m 6 --interface "$1" --noproxy '*' \
+		"http://$S_GATEWAY/eportal/InterFace.do?method=getOnlineUserInfo" 2>/dev/null
+}
 
+portal_info() {
+	local body
+	body=$(portal_query "$1") || return 1
+	[ "$(_pj "$body" result)" = success ] || return 1
+	portal_fields "$body"
+}
+
+portal_fields() {
+	local body="$1"
 	printf 'pname=%s\n'  "$(_pj "$body" userName)"
 	printf 'puser=%s\n'  "$(_pj "$body" userId)"
 	printf 'pgroup=%s\n' "$(_pj "$body" userGroup)"

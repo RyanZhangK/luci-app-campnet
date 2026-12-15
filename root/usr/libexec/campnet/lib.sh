@@ -167,6 +167,13 @@ load_settings() {
 	S_SERVER_IP=$(uciq campnet.settings.server_ip)
 	S_CTMO=$(uciqn campnet.settings.curl_connect_timeout 5)
 	S_TMO=$(uciqn campnet.settings.curl_timeout 12)
+	# mwan3 成员接口的健康探测目标。**必须非空**：dial.sh 建 mwan3 接口时
+	# 读的就是它。早期版本没有这个变量，`for ip in $S_TRACK_IPS` 永远空转，
+	# 建出来的成员接口一个 track_ip 都没有 —— mwan3 会一直报
+	# "interface xxx is unknown and tracking is disabled"，并把它当未知成员
+	# 摘掉主表路由不再装回，线路于是「有 IP 但完全不可达」。
+	S_TRACK_IPS=$(uciq campnet.settings.track_ip)
+	S_TRACK_IPS=${S_TRACK_IPS:-1.1.1.1 1.0.0.1}
 	# 多播均衡兜底：若 settings 中没启用但存在 ≥2 个启用账号，也按 1 处理（见 dial.sh）
 	[ "$S_ENABLED" = "1" ] || S_ENABLED=0
 }
@@ -309,7 +316,7 @@ camp_migrate_legacy() {
 			uci -q set "campnet.$l.metric=$(uciqn "campnet.$acc.metric" 10)"
 			uci -q set "campnet.$l.weight=$(uciqn "campnet.$acc.weight" 10)"
 			uci -q set "campnet.$l.route_metric=$(uciqn "campnet.$acc.route_metric" 20)"
-			# 把旧的短名搬到线路段上，这样 macvlan 设备名（campnet_<base>）
+			# 把旧的通道短名搬到线路段上，这样 macvlan 设备名（campnet_<base>）
 			# 与 mwan3 里已有的接口名都不变，认证与均衡不受影响。
 			ob=$(acct_opt "$acc" ifbase)
 			[ -n "$ob" ] || ob=$(base_of "$acc")
@@ -495,37 +502,78 @@ dev_default_gw() {
 	ip -4 route show dev "$1" 2>/dev/null | awk '$1=="default" { print $3; exit }'
 }
 
-# probe_online <dev>：0=在线(204)；1=需要认证(被劫持/门户)；2=离线/网关不可达
+# 传输成功与认证成功分别记录。普通跳转或超时均不足以证明需要登录。
 probe_online() {
-	local dev="$1" code gcode
-	code=$(curl -s -o /dev/null -w '%{http_code}' --interface "$dev" \
+	local code
+	code=$(curl -s -o /dev/null -w '%{http_code}' --interface "$1" -4 \
 		--connect-timeout "${S_CTMO:-3}" --max-time "${S_TMO:-5}" --noproxy '*' \
-		"$S_PROBE_URL" 2>/dev/null)
-	case "$code" in
-		204) return 0 ;;
-		200|301|302|303|307|308) return 1 ;;
-	esac
-	# 探针未果 → 看门户网关是否可达（区分 需认证 / 真离线）
-	gcode=$(curl -s -o /dev/null -w '%{http_code}' --interface "$dev" \
-		--connect-timeout 3 --max-time 5 --noproxy '*' "http://$S_GATEWAY/" 2>/dev/null)
-	case "$gcode" in
-		200|301|302|303|307|308) return 1 ;;
-	esac
-	return 2
+		"$S_PROBE_URL" 2>/dev/null) && [ "$code" = 204 ]
 }
 
-# probe_status <dev> → stdout: no_ip|authenticated|need_auth|offline
-# 注意：必须先用普通命令取回码再判断。写成 `if probe_online; then ...; fi`
-# 后在 fi 之后取 $? 恒为 0（POSIX: if 无 else 分支且条件为假时返回 0），
-# 会把 need_auth 误判成 offline。
+# 每次调用都重置结果，避免沿用上一线路或上次重试的凭据上下文。
+assess_line() {
+	local dev="$1" addr body result uid pip page
+	HEALTH=unknown; INTERNET=unknown; INFO=""; LOGIN_QS=""; MODE=$S_AUTH_MODE
+	addr=$(dev_ip "$dev")
+	[ -n "$addr" ] || { HEALTH=no_ip; return; }
+	INTERNET=failed
+	probe_online "$dev" && INTERNET=ok
+	if [ "$MODE" != ruijie ]; then
+		body=$(portal_query "$dev") || body=""
+		result=$(_pj "$body" result)
+		if [ "$result" = wait ]; then
+			sleep 1
+			body=$(portal_query "$dev") || body=""
+			result=$(_pj "$body" result)
+			case "$result" in success|fail|failed) ;; *) return 0 ;; esac
+		fi
+		if [ "$result" = success ]; then
+			uid=$(_pj "$body" userId); pip=$(_pj "$body" userIp)
+			[ -n "$uid" ] && [ -n "$USERNAME" ] && [ "$pip" = "$addr" ] || return 0
+			[ "$uid" = "$USERNAME" ] || { HEALTH=conflict; return; }
+			INFO=$(portal_fields "$body")
+			HEALTH=authenticated
+			return
+		fi
+	fi
+	if [ "$INTERNET" = ok ]; then HEALTH=reachable; return; fi
+	page=$(harvest_portal_response "$dev")
+	case "$page" in
+		*webauth.do*|*distoken=*)
+			[ "$MODE" = eportal ] || { MODE=ruijie; HEALTH=need_auth; }
+			return 0 ;;
+	esac
+	if [ "$MODE" != ruijie ]; then
+		LOGIN_QS=$(_eportal_query_string "$dev" "$page")
+		if [ -n "$LOGIN_QS" ]; then MODE=eportal; HEALTH=need_auth; fi
+	fi
+	return 0
+}
+
 probe_status() {
-	local dev="$1" rc
-	dev_has_ip "$dev" || { echo no_ip; return; }
-	probe_online "$dev"
-	rc=$?
-	[ "$rc" -eq 0 ] && { echo authenticated; return; }
-	[ "$rc" -eq 1 ] && { echo need_auth; return; }
-	echo offline
+	assess_line "$1"
+	echo "$HEALTH"
+}
+
+save_health() {
+	local line="$1" dev="$2" acc="$3" msg kv last
+	case "$HEALTH" in
+		authenticated) msg="门户已认证" ;;
+		reachable) msg="外网正常，门户身份未确认" ;;
+		conflict) msg="门户账号与配置不符，已暂停登录" ;;
+		no_ip) msg="等待 DHCP" ;;
+		*) msg="未确认门户状态，等待复查" ;;
+	esac
+	last=$(state_read "$line" last_ok)
+	[ "$INTERNET" = ok ] && last=$(date +%s)
+	set --
+	while IFS= read -r kv; do
+		case "$kv" in pname=*|puser=*|pgroup=*|pfee=*|pip=*|pmac=*) set -- "$@" "${kv%%=*}" "${kv#*=}" ;; esac
+	done <<EOF
+$INFO
+EOF
+	state_write "$line" status "$HEALTH" internet "$INTERNET" last_ok "$last" \
+		ip "$(dev_ip "$dev")" mac "$(dev_mac "$dev")" dev "$dev" account "$acc" msg "$msg" "$@"
 }
 
 # 在线硬校验（认证后使用）：204 或 ping 通 223.5.5.5
@@ -595,7 +643,7 @@ sanitize_msg() { printf '%s' "$1" | tr '\n\r' '  ' | cut -c1-200; }
 # 返回：0=成功在线 1=失败 2=接口未就绪 3=锁占用
 # ------------------------------------------------------------
 run_login() {
-	local line="$1" force="$2" acc iface dev tried ok
+	local line="$1" force="${2:-}" acc iface dev
 	load_settings
 	[ "$S_ENABLED" = "1" ] || { log WARN "插件已停用(enabled=0)，跳过线路[$line]"; return 0; }
 	[ "$(line_enabled "$line")" = "1" ] || { log INFO "线路[$line] 未启用，跳过"; return 0; }
@@ -611,15 +659,6 @@ run_login() {
 	iface=$(line_iface "$line")
 	dev=$(iface_to_dev "$iface")
 	ACCOUNT="$acc"; LINE="$line"; DEV="$dev"
-
-	# 已在线且非强制 → 直接成功
-	[ "$force" = "--force" ] || {
-		if probe_status "$dev" | grep -q authenticated; then
-			state_write "$line" status authenticated ip "$(dev_ip "$dev")" mac "$(dev_mac "$dev")" \
-				dev "$dev" account "$acc" msg "已在线"
-			return 0
-		fi
-	}
 
 	secret_read "$acc" || {
 		state_write "$line" status error ip "$(dev_ip "$dev")" dev "$dev" account "$acc" \
@@ -639,39 +678,44 @@ run_login() {
 		return 3
 	}
 
-	state_write "$line" status authing ip "$(dev_ip "$dev")" mac "$(dev_mac "$dev")" \
-		dev "$dev" account "$acc" msg "认证中…"
-	tried=0; ok=0
+	LOGIN_OWNER=1
+	_login_locked "$line" "$force" "$dev" "$acc"
+	local rc=$?
+	lock_release "login-$line"
+	LOGIN_OWNER=0
+	return "$rc"
+}
+
+_login_locked() {
+	local line="$1" force="$2" dev="$3" acc="$4" tried=0 ok=0
 	while [ "$tried" -lt "$S_MAX_RETRY" ]; do
+		if [ "$force" = --force ] && [ "$tried" = 0 ]; then
+			MODE=$S_AUTH_MODE; LOGIN_QS=""
+			[ "$MODE" != auto ] || MODE=$(detect_portal_type "$dev")
+		else
+			assess_line "$dev"
+			if [ "$HEALTH" != need_auth ]; then
+				save_health "$line" "$dev" "$acc"
+				case "$HEALTH" in authenticated|reachable) return 0 ;; *) return 2 ;; esac
+			fi
+		fi
 		tried=$((tried + 1))
-		[ "$tried" -gt 1 ] && log INFO "线路[$line] 第 $tried 次尝试"
-		case "$S_AUTH_MODE" in
+		state_write "$line" status authing dev "$dev" account "$acc" msg "认证中"
+		case "$MODE" in
 			eportal) auth_eportal && ok=1 ;;
-			auto)
-				# auto：先按页面特征探测门户类型，再回退尝试
-				if detect_portal_type "$dev" | grep -q eportal; then
-					{ auth_eportal || auth_ruijie; } && ok=1
-				else
-					{ auth_ruijie || auth_eportal; } && ok=1
-				fi
-				;;
-			*) auth_ruijie && ok=1 ;;
+			ruijie) auth_ruijie && ok=1 ;;
+			*) return 2 ;;
 		esac
-		[ "$ok" -eq 1 ] && break
+		if [ "$ok" = 1 ]; then
+			assess_line "$dev"
+			[ "$HEALTH" != need_auth ] || HEALTH=unknown
+			save_health "$line" "$dev" "$acc"
+			case "$HEALTH" in authenticated|reachable) return 0 ;; *) return 2 ;; esac
+		fi
 		[ "$tried" -lt "$S_MAX_RETRY" ] && sleep "$S_RETRY_DELAY"
 	done
-
-	lock_release "login-$line"
-
-	if [ "$ok" -eq 1 ]; then
-		state_write "$line" status authenticated ip "$(dev_ip "$dev")" mac "$(dev_mac "$dev")" \
-			dev "$dev" account "$acc" msg "登录成功（第 ${tried} 次）"
-		log INFO "线路[$line]（账号[$acc]）认证成功 (接口 $iface/$dev)"
-		return 0
-	fi
-	state_write "$line" status error ip "$(dev_ip "$dev")" mac "$(dev_mac "$dev")" \
-		dev "$dev" account "$acc" msg "认证失败（重试 ${S_MAX_RETRY} 次）"
-	log ERROR "线路[$line]（账号[$acc]）认证失败（接口 $dev）"
+	state_write "$line" status error dev "$dev" account "$acc" msg "认证失败（尝试 $tried 次）"
+	log ERROR "线路[$line] 认证失败（接口 $dev）"
 	return 1
 }
 

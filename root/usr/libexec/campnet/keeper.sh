@@ -29,6 +29,40 @@ done
 
 # 干净退出（procd stop / TERM）
 trap 'exit 0' TERM INT HUP
+trap 'drop_bound_route; [ "$LOGIN_OWNER" != 1 ] || lock_release "login-$LINE"' EXIT
+
+drop_bound_route() {
+	[ -n "$PIN_TABLE" ] || return 0
+	ip -4 rule del pref 1998 from "$PIN_IP/32" oif "$PIN_DEV" lookup "$PIN_TABLE" 2>/dev/null
+	PIN_TABLE=""
+}
+
+# mwan3 的 iif 规则给出当前成员表号。仅匹配本机显式绑副接口的 IPv4 套接字。
+sync_bound_route() {
+	local dev="$1" addr="$2" rules table
+	case "$dev" in campnet_*) ;; *) drop_bound_route; return ;; esac
+	[ -n "$addr" ] || { drop_bound_route; return; }
+	rules=$(ip -4 rule show)
+	table=$(printf '%s\n' "$rules" | awk -v d="$dev" '
+		$4=="iif" && $5==d && $6=="lookup" && $7~/^[0-9]+$/ && $1+0==1000+$7 {print $7;exit}')
+	if [ -z "$table" ] || ! ip -4 route show table "$table" default dev "$dev" | grep -q '^default via '; then
+		drop_bound_route
+		return
+	fi
+	if [ "$PIN_TABLE:$PIN_DEV:$PIN_IP" != "$table:$dev:$addr" ]; then
+		drop_bound_route
+	fi
+	if printf '%s\n' "$rules" | awk -v d="$dev" -v a="$addr" -v t="$table" '
+		$1=="1998:" && $3==a && $4=="oif" && $5==d && $6=="lookup" && $7==t {found=1}
+		END{exit !found}'; then
+		return
+	fi
+	if ip -4 rule add pref 1998 from "$addr/32" oif "$dev" lookup "$table"; then
+		PIN_TABLE=$table; PIN_DEV=$dev; PIN_IP=$addr
+	else
+		log WARN "keeper[$LINE] 无法绑定副线路路由表"
+	fi
+}
 
 # 分片睡眠：ash 在前台子进程（sleep）运行期间不会执行 trap，整段 sleep 120
 # 会让 procd stop 等满 5s 超时再 SIGKILL。切成 1 秒一片，停止/重启就能秒退。
@@ -44,49 +78,16 @@ log INFO "keeper[线路=$LINE] 启动"
 
 while :; do
 	load_settings
-	[ "$S_ENABLED" = "1" ] || { nap "${INTERVAL:-60}"; continue; }
-	[ "$(line_enabled "$LINE")" = "1" ] || { nap "${INTERVAL:-60}"; continue; }
+	[ "$S_ENABLED" = "1" ] || { drop_bound_route; nap "${INTERVAL:-60}"; continue; }
+	[ "$(line_enabled "$LINE")" = "1" ] || { drop_bound_route; nap "${INTERVAL:-60}"; continue; }
 
 	acc=$(line_account "$LINE")
-	[ -n "$acc" ] || { nap "${INTERVAL:-60}"; continue; }
-	[ "$(acct_enabled "$acc")" = "1" ] || { nap "${INTERVAL:-60}"; continue; }
+	[ -n "$acc" ] || { drop_bound_route; nap "${INTERVAL:-60}"; continue; }
+	[ "$(acct_enabled "$acc")" = "1" ] || { drop_bound_route; nap "${INTERVAL:-60}"; continue; }
 
 	dev=$(line_dev "$LINE")
-	DEV="$dev"
-
-	st=$(probe_status "$dev")
-	ip=$(dev_ip "$dev"); mac=$(dev_mac "$dev")
-
-	case "$st" in
-		authenticated)
-			# 顺带刷新门户回传的实名信息（姓名/用户组/余额），供总览页展示。
-			# 抓不到就沿用上一次的值，绝不覆盖成空。
-			# 注意用「按行读取 + set --」组装实参：实名可能含空格，
-			# 直接 `$pinfo` 展开会被词切分拆散，state_write 的键值对就错位了。
-			pinfo=$(portal_info "$dev")
-			[ -n "$pinfo" ] || pinfo=$(printf 'pname=%s\npuser=%s\npgroup=%s\npfee=%s\n' \
-				"$(state_read "$LINE" pname)" "$(state_read "$LINE" puser)" \
-				"$(state_read "$LINE" pgroup)" "$(state_read "$LINE" pfee)")
-			set --
-			while IFS= read -r kv; do
-				[ -n "$kv" ] || continue
-				set -- "$@" "${kv%%=*}" "${kv#*=}"
-			done <<EOF
-$pinfo
-EOF
-			state_write "$LINE" status authenticated ip "$ip" mac "$mac" dev "$dev" \
-				account "$acc" msg "在线" "$@"
-			;;
-		no_ip)
-			state_write "$LINE" status no_ip ip "" mac "$mac" dev "$dev" account "$acc" msg "接口无 IP（等待 DHCP）"
-			log INFO "keeper[$LINE] 接口 $dev 暂无 IP"
-			;;
-		need_auth|offline)
-			state_write "$LINE" status "$st" ip "$ip" mac "$mac" dev "$dev" account "$acc" msg "离线，尝试认证"
-			log INFO "keeper[$LINE] 检测到 $st，尝试自动登录…"
-			run_login "$LINE"
-			;;
-	esac
+	sync_bound_route "$dev" "$(dev_ip "$dev")"
+	run_login "$LINE" --keeper
 
 	nap "${INTERVAL:-$S_CHECK_INTERVAL}"
 done

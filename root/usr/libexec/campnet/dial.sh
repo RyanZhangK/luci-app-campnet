@@ -242,6 +242,34 @@ _prune_resources() {
 	return 0
 }
 
+# LAN 客户端网段（CIDR）。mwan3 的均衡规则要按源地址限定，见 dial_mwan3_setup。
+_lan_cidr() {
+	local addr mask net
+	addr=$(uci -q get network.lan.ipaddr | awk '{print $1}')
+	[ -n "$addr" ] || return 1
+	case "$addr" in
+		*/*) net=$(ipcalc.sh "$addr" 2>/dev/null) ;;
+		*) mask=$(uci -q get network.lan.netmask)
+		   net=$(ipcalc.sh "$addr" "${mask:-255.255.255.0}" 2>/dev/null) ;;
+	esac
+	printf '%s\n' "$net" | awk -F= '$1=="NETWORK"{n=$2} $1=="PREFIX"{p=$2}
+		END{if(n!="" && p>0 && p<=32) print n "/" p}'
+}
+
+# 等 netifd 真正把地址和路由装好（ifup 之后 DHCP 是异步的）。
+# 用法: _wait_iface_ready <dev> [超时秒数]
+_wait_iface_ready() {
+	local d="$1" t="${2:-15}" i=0
+	while [ "$i" -lt "$t" ]; do
+		if [ -n "$(dev_ip "$d")" ] && ip route show dev "$d" 2>/dev/null | grep -q .; then
+			return 0
+		fi
+		sleep 1
+		i=$((i + 1))
+	done
+	return 1
+}
+
 # ------------------------------------------------------------
 # pass1：macvlan + DHCP + 防火墙
 # ------------------------------------------------------------
@@ -345,6 +373,12 @@ dial_net_setup() {
 			fi
 		fi
 		ifup "$devname" >/dev/null 2>&1 || true
+		# ifup 是**异步**的：地址和路由由 netifd 稍后装上。紧接着 pass2 会
+		# mwan3 restart 重排成员路由，两者抢跑时会出现「接口有 IP、主表里
+		# 没有它的路由」的残废状态（实测：认证探针全部 3.1 s 超时，keeper
+		# 每轮判未在线，第二个账号永远登录不上）。这里必须等就位再往下走。
+		_wait_iface_ready "$devname" 15 \
+			|| log WARN "dial: $devname 15s 内未拿到地址/路由，本轮认证很可能失败"
 	done
 	[ -x /etc/init.d/firewall ] && /etc/init.d/firewall reload >/dev/null 2>&1 || true
 	return 0
@@ -355,6 +389,7 @@ dial_net_setup() {
 # ------------------------------------------------------------
 dial_mwan3_setup() {
 	local targets n t iface metric weight member desired cur metric_mismatch member_metric oldm
+	local cur_track lan_net
 	targets=$(_balance_targets)
 	n=$(echo $targets | wc -w)
 	[ "$n" -ge 2 ] || {
@@ -399,10 +434,22 @@ dial_mwan3_setup() {
 			uci -q set "mwan3.$iface.enabled=1"
 			uci -q set "mwan3.$iface.family=ipv4"
 			uci -q set "mwan3.$iface.reliability=2"
+			mark mwan3iface "$iface"
+			DIRTY=1
+		fi
+		# track_ip 必须每轮校验，不能只在「新建接口段」时写。旧版本正是这样：
+		# 建段时 $S_TRACK_IPS 是空变量 → 成员接口一个探测目标都没有，mwan3 于是
+		# 长期报 "interface xxx is unknown and tracking is disabled"，并把该接口
+		# 当未知成员摘掉主表路由且不再装回。表现是「接口有 IP、ping 不动、
+		# --interface 绑定直接 ENETUNREACH」，keeper 每轮都判定未在线。
+		cur_track=$(uci -q get "mwan3.$iface.track_ip")
+		# 已有的探测目标可能由管理员维护，仅补齐空列表。
+		if [ -z "$cur_track" ]; then
 			for ip in $S_TRACK_IPS; do
 				uci -q add_list "mwan3.$iface.track_ip=$ip"
 			done
-			mark mwan3iface "$iface"
+			[ -n "$(uci -q get "mwan3.$iface.track_method")" ] \
+				|| uci -q set "mwan3.$iface.track_method=ping"
 			DIRTY=1
 		fi
 		if ! uci -q get "mwan3.$member" >/dev/null 2>&1; then
@@ -464,6 +511,20 @@ dial_mwan3_setup() {
 		mark mwan3rule campnet_rule
 		DIRTY=1
 	fi
+	# 规则必须**只匹配 LAN 客户端**，不能留成「dest 0.0.0.0/0 全部流量」。
+	# mwan3 的 nft mangle OUTPUT 链同样会套用策略，于是路由器**自身**发出的
+	# 连接被 50/50 打上两条 WAN 的 mark；而本插件全程用 --interface/源地址
+	# 绑接口（keeper 探活、门户登录、portal_info 全是这样），一旦 mark 把出口
+	# 指到另一条线，连接就成了「源地址与出口不匹配」，被校园侧静默丢弃：
+	# 探针约 20-30% 假失败 → keeper 反复判 need_auth、反复重登，用户看到的就是
+	# 「第二个账号总是登录不上」。实测：mwan3 stop 后本机探针 8/8 全通，
+	# 一 start 就恢复 25% 失败率。
+	lan_net=$(_lan_cidr)
+	if [ -n "$lan_net" ]; then
+		uci_chk "mwan3.campnet_rule.src_ip" "$lan_net"
+	else
+		log WARN "dial: 取不到 LAN 网段，mwan3 规则未限定源地址（本机连接可能被均衡打乱出口）"
+	fi
 
 	# 提交配置（若有变更）
 	[ "$DIRTY" -eq 1 ] && uci -q commit mwan3
@@ -479,6 +540,18 @@ dial_mwan3_setup() {
 		else
 			log WARN "dial: mwan3 restart 失败，请手动检查"
 		fi
+		# mwan3 重载会重排成员接口的路由。重排后若某成员在主表里一条路由
+		# 都不剩，这条线路等于没有 L3（所有绑定该接口的请求直接
+		# ENETUNREACH）。这里自愈一次：重新 ifup 并等就位。
+		for t in $targets; do
+			iface=${t%%|*}
+			[ "$iface" = "$(_resolve_uplink)" ] && continue
+			ip route show dev "$iface" 2>/dev/null | grep -q . && continue
+			log WARN "dial: $iface 在 mwan3 重载后路由缺失，重新拉起"
+			ifup "$iface" >/dev/null 2>&1 || true
+			_wait_iface_ready "$iface" 15 \
+				|| log WARN "dial: $iface 仍无路由，请检查 DHCP/上行连接"
+		done
 	fi
 	return 0
 }

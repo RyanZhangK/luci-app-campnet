@@ -43,8 +43,8 @@ text_status() {
 		iface=$(line_iface "$l"); dev=$(iface_to_dev "$iface")
 		ip=$(dev_ip "$dev")
 		st=$(_line_state "$l" status)
-		printf ' 线路[%-8s] %-13s %-15s 账号=%-8s 设备=%s\n' \
-			"$l" "$st" "${ip:--}" "$acc" "$dev"
+		printf ' 线路[%-8s] %-13s %-15s 账号=%-8s 设备=%s 外网=%s\n' \
+			"$l" "$st" "${ip:--}" "$acc" "$dev" "$(_line_state "$l" internet)"
 	done
 	echo "--------------------------------------------------"
 	echo " 最近日志 5 行:"
@@ -84,7 +84,7 @@ json_status() {
 	# total/online 只统计**启用**的线路：停用是用户有意关掉的，
 	# 把它算进分母会让状态页横幅永远显示"未全部在线" —— 一个假警报。
 	# 停用的线路仍会出现在 lines[] 里（表格上标「已停用」），只是不计入分母。
-	local online=0 total=0 nall=0 en
+	local authenticated=0 internet online=0 total=0 nall=0 en
 	json_add_array "lines"
 	for l in $(camp_line_ids); do
 		nall=$((nall + 1))
@@ -94,9 +94,11 @@ json_status() {
 		st=$(_line_state "$l" status)
 		msg=$(state_read "$l" msg)
 		en=$(line_enabled "$l")
+		internet=$(_line_state "$l" internet)
 		if [ "$en" = "1" ]; then
 			total=$((total + 1))
-			[ "$st" = "authenticated" ] && online=$((online + 1))
+			[ "$st" = "authenticated" ] && authenticated=$((authenticated + 1))
+			[ "$internet" = ok ] && online=$((online + 1))
 		fi
 
 		json_add_object ""
@@ -109,6 +111,8 @@ json_status() {
 			json_add_string "ip" "${ip:-}"
 			json_add_string "mac" "${mac:-}"
 			json_add_string "status" "$st"
+			json_add_string "internet" "$internet"
+			json_add_string "last_ok" "$(state_read "$l" last_ok)"
 			json_add_string "msg" "$(sanitize_msg "${msg:-}")"
 			# 门户回传的实名信息（可能为空，UI 需降级显示）
 			json_add_string "pname" "$(state_read "$l" pname)"
@@ -148,6 +152,7 @@ json_status() {
 	# total/online = 仅启用线路；lines_all = 全部线路（含停用）。
 	# 两者一起给出，UI 才能区分「一条线路都没配」和「配了但全停用了」。
 	json_add_int "total" "$total"
+	json_add_int "authenticated" "$authenticated"
 	json_add_int "online" "$online"
 	json_add_int "lines_all" "$nall"
 	json_dump

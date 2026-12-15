@@ -48,7 +48,8 @@ return view.extend({
 						E('th', { 'class': 'th' }, [ _('线路') ]),
 						E('th', { 'class': 'th' }, [ _('归属账号') ]),
 						E('th', { 'class': 'th' }, [ _('设备') ]),
-						E('th', { 'class': 'th' }, [ _('状态') ]),
+						E('th', { 'class': 'th' }, [ _('门户认证') ]),
+						E('th', { 'class': 'th' }, [ _('外网探测') ]),
 						E('th', { 'class': 'th' }, [ _('IP') ])
 					])
 				]),
@@ -83,7 +84,7 @@ return view.extend({
 			bannerEl,
 			/* 首屏只留"几条线在线"和"数据是什么时候的" */
 			E('div', { 'class': 'cbi-section' }, [
-				E('div', { 'class': 'cbi-section-descr', 'style': 'margin:0' }, [ _('在线线路') ]),
+				E('div', { 'class': 'cbi-section-descr', 'style': 'margin:0' }, [ _('外网可用线路') ]),
 				onlineEl,
 				updatedEl
 			]),
@@ -127,7 +128,12 @@ return view.extend({
 				txt = _('%d 条线路在线 / 共 %d 条。').format(online, total);
 			} else {
 				cls = 'alert-message error';
-				txt = _('全部 %d 条线路均未认证，校园网可能已断线。').format(total);
+				txt = _('共 %d 条线路，尚无外网探测成功记录。').format(total);
+			}
+			if (settings.enabled && total > 0 && s.authenticated != null) {
+				txt += ' ' + _('门户确认身份的线路为 %d 条。').format(s.authenticated);
+				if (lines.some(function(l) { return l.enabled && l.status === 'conflict'; }))
+					cls = 'alert-message warning';
 			}
 			bannerEl.className = 'cbi-section ' + cls;
 			clear(bannerEl);
@@ -146,7 +152,7 @@ return view.extend({
 			clear(lineBody);
 			if (!lines.length) {
 				lineBody.appendChild(E('tr', { 'class': 'tr' }, [
-					E('td', { 'class': 'td', 'colspan': '5' }, [
+					E('td', { 'class': 'td', 'colspan': '6' }, [
 						common.emptyText(_('尚未配置线路。'), common.settingsUrl(), _('到设置页添加'))
 					])
 				]));
@@ -163,6 +169,12 @@ return view.extend({
 					E('td', { 'class': 'td' }, [ l.account || E('em', {}, [ _('未绑定') ]) ]),
 					E('td', { 'class': 'td' }, [ l.dev || '-' ]),
 					E('td', { 'class': 'td' }, [ common.badge(l.status, l.msg || '') ]),
+					E('td', { 'class': 'td' }, [
+						common.badge(l.internet || 'unknown'),
+						l.last_ok ? E('div', { 'class': 'cbi-section-descr' }, [
+							_('上次成功') + ' ' + new Date(Number(l.last_ok) * 1000).toLocaleString()
+						]) : ''
+					]),
 					E('td', { 'class': 'td' }, [ l.ip || '-' ])
 				]));
 			});

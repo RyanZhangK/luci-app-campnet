@@ -61,6 +61,10 @@ var checkUpdate = rpc.declare({
  * 不支持 color-mix 时退回第一段的纯色。
  * 文本标签始终在，颜色只是辅助 —— 不靠颜色单独表意。 */
 var STATUS = {
+	reachable:     { text: _('身份未确认'), v: '--info', fb: '#0284c7' },
+	conflict:      { text: _('账号不符'), v: '--danger', fb: '#dc2626' },
+	ok:            { text: _('外网正常'), v: '--success', fb: '#16a34a' },
+	failed:        { text: _('探测失败'), v: '--warning', fb: '#ea580c' },
 	authenticated: { text: _('已认证'), v: '--success',    fb: '#16a34a' },
 	authing:       { text: _('认证中'), v: '--info',       fb: '#0284c7' },
 	need_auth:     { text: _('需认证'), v: '--warning',    fb: '#ea580c' },
