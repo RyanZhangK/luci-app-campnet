@@ -19,8 +19,8 @@ const paths = {
  more:"M5 12h.05M12 12h.05M19 12h.05"
 };
 
-const palette = ['var(--lake)', 'var(--sea)', '#9985b1', '#b38b55'];
-const tone = n => palette[n % palette.length];
+// 线路颜色跟随完整列表的顺序，筛选时保持不变。
+const tone = n => n===0?'var(--lake)':n===1?'var(--sea)': 'hsl('+((278+(n-2)*137.5)%360)+',32%,54%)';
 const url = page => L.url('admin/services/campnet/' + page);
 function node(tag, cls, ...kids) {
 	const el = document.createElement(tag);
@@ -127,7 +127,7 @@ function formatRate(v) {
 	const div=v>=1e9?1e9:v>=1e6?1e6:v>0?1e3:1e6;
 	return [(v/div).toFixed(1),div===1e9?'Gbps':div===1e3?'Kbps':'Mbps'];
 }
-function plot(canvas,points,peak,id,cursor,tip) {
+function plot(canvas,points,peak,id,tip) {
 	const w=canvas.clientWidth,h=canvas.clientHeight;
 	if(!w||!h)return;
 	const defs=svg('defs',{}),grad=svg('linearGradient',{id,x1:0,y1:0,x2:0,y2:1});
@@ -145,14 +145,29 @@ function plot(canvas,points,peak,id,cursor,tip) {
 	}
 	canvas.append(svg('path',{d:d+' V'+h+' H'+pts[0].x+' Z',fill:'url(#'+id+')'}),
 		svg('path',{d,stroke:'var(--series)','stroke-width':2,fill:'none'}));
-	const sel=cursor==null?a:pts.reduce((v,p)=>Math.abs(p.x-w*cursor)<Math.abs(v.x-w*cursor)?p:v);
-	if(cursor!=null){
-		canvas.append(svg('path',{d:'M'+sel.x+' 0V'+h,stroke:'currentColor',opacity:.36,'stroke-dasharray':'3 3'}));
-		tip.hidden=false;tip.textContent=(last===sel.t?'现在':last-sel.t+' 秒前')+' · '+formatRate(sel.rx).join(' ');
+	// 鼠标联动时只移动标记，不重新生成所有线路的曲线。
+	const guide=svg('path',{stroke:'currentColor',opacity:.36,'stroke-dasharray':'3 3'});
+	const marker=svg('g',{});
+	marker.append(svg('circle',{r:6,fill:'var(--series)',opacity:.19}),
+		svg('circle',{r:3.3,fill:'var(--series)',stroke:'Canvas','stroke-width':1}));
+	canvas.append(guide,marker);
+	return cursor=>{
+		const sel=cursor==null?a:pts.reduce((v,p)=>Math.abs(p.x-w*cursor)<Math.abs(v.x-w*cursor)?p:v);
+		marker.setAttribute('transform','translate('+sel.x+' '+sel.y+')');
+		guide.setAttribute('d',cursor==null?'':'M'+sel.x+' 0V'+h);
+		tip.hidden=cursor==null;
+		if(cursor==null)return;
+		tip.textContent=(last===sel.t?'现在':last-sel.t+' 秒前')+' · '+formatRate(sel.rx).join(' ');
 		tip.style.left=cursor>.5?'0':'auto';tip.style.right=cursor>.5?'auto':'0';
-	}
-	canvas.append(svg('circle',{cx:sel.x,cy:sel.y,r:6,fill:'var(--series)',opacity:.19}),
-		svg('circle',{cx:sel.x,cy:sel.y,r:3.3,fill:'var(--series)',stroke:'Canvas','stroke-width':1}));
+	};
+}
+
+function selector(title, choices) {
+	const el=node('select','cbi-input-select');
+	el.setAttribute('aria-label',title);
+	el.title=title;
+	choices.forEach(([value,text])=>el.add(new Option(text,value)));
+	return el;
 }
 
 return view.extend({
@@ -162,32 +177,64 @@ return view.extend({
 	render(initial) {
 		if(!initial || initial.error || !Array.isArray(initial.lines))return common.errorCard(initial?.error||'未取得线路状态');
 		const root=box('');root.id='cn-overview';
-		const css=node('link');css.rel='stylesheet';css.href=L.resource('view/campnet/overview.css')+'?ui=120b';
+		const css=node('link');css.rel='stylesheet';css.href=L.resource('view/campnet/overview.css')+'?ui=multi1';
 		const summary=box('cn-row'),commands=box('headcmd',link('添加账号',url('settings')+'#new-account'),
 			link('添加线路',url('settings')+'#new-line'));
 		const grid=box('dashboard'),flow=box('cbi-section block'),feed=box('cbi-section block');
 		const account=node('details','cn-sub cbi-section'),info=box('cn-note'),error=box('cn-note warn');
 		account.append(node('summary','','门户账号信息'),info);
-		root.append(css,box('statebar',summary,commands),error,grid,box('dashboard lower',flow,feed),account);
+		const layout=selector('显示方式',[['auto','自动布局'],['cards','详细卡片'],['list','紧凑列表']]);
+		const owner=selector('按账号筛选',[['','全部账号']]);
+		const healthFilter=selector('按状态筛选',[['','全部状态'],['attention','需关注'],['online','在线'],['off','已停用']]);
+		const filters=box('cn-row filters',owner,healthFilter,layout);
+		const result=label('muted');
+		result.setAttribute('aria-live','polite');
+		const toolbar=box('cn-row cn-tools',filters,result);
+		const expanded=new Set();
+		try {
+			const saved=localStorage.getItem('campnet.layout');
+			if(['cards','list'].includes(saved))layout.value=saved;
+		} catch(e) { /* 浏览器可能禁用本地存储 */ }
+		layout.addEventListener('change',()=>{
+			try { localStorage.setItem('campnet.layout',layout.value); } catch(e) {}
+			renderState();
+		});
+		function filterLines(){
+			renderState();
+			sample();
+		}
+		owner.addEventListener('change',filterLines);
+		healthFilter.addEventListener('change',filterLines);
+		root.append(css,box('statebar',summary,commands),error,toolbar,grid,box('dashboard lower',flow,feed),account);
 		let state=initial, cards=[],cursor=null,reading=false,refreshing=false,logBusy=false;
 		const series=new Map(),pending=new Map();
+		let compact=false,frame=0;
+		function scheduleDraw(){
+			if(!frame)frame=requestAnimationFrame(()=>{
+				frame=0;
+				cards.forEach(c=>c.moveCursor?.(cursor));
+			});
+		}
 		function draw(){
-			const peak=Math.max(1,...cards.map(c=>Math.max(0,...(series.get(c.l.dev)||[]).map(p=>p.rx))));
+			const samples=cards.map(c=>c.enabled&&c.l.ip?(series.get(c.l.dev)||[]):[]);
+			const peak=Math.max(1,...samples.map(points=>Math.max(0,...points.map(p=>p.rx))));
 			cards.forEach((c,i)=>{
-				const points=c.l.enabled&&c.l.ip?(series.get(c.l.dev)||[]):[],p=points[points.length-1];
+				const points=samples[i],p=points[points.length-1];
 				for(const [el,val] of [[c.rx,p?.rx],[c.tx,p?.tx]]){
 					const [n,u]=formatRate(val);el.querySelector('b').textContent=n;el.querySelector('small').textContent=u;
 				}
 				c.canvas.setAttribute('aria-label',c.l.id+'，最近一分钟下载速率，当前 '+formatRate(p?.rx).join(' '));
-				plot(c.canvas,points,peak,'cn-area-'+i,cursor,c.tip);
+				c.moveCursor=plot(c.canvas,points,peak,'cn-area-'+i,c.tip);
+				c.moveCursor?.(cursor);
 			});
 		}
 		async function sample(){
 			if(reading)return;
 			reading=true;
 			try{
-				const devices=[...new Set(cards.filter(c=>c.l.enabled&&c.l.dev).map(c=>c.l.dev))];
-				await Promise.all(devices.map(async dev=>{
+				const devices=new Set(cards.filter(c=>c.enabled&&c.l.ip&&c.l.dev).map(c=>c.l.dev));
+				for(const dev of series.keys())if(!devices.has(dev))series.delete(dev);
+				await Promise.all([...devices].map(async dev=>{
 					try{series.set(dev,rates(await bandwidth('interface',dev)))}catch(e){series.delete(dev)}
 				}));
 				draw();
@@ -207,14 +254,11 @@ return view.extend({
 		function metric(key,text,unit){
 			return box('cn-rate',box('cn-label',icon(key),text),box('ratevalue',node('b','','—'),node('small','',unit)));
 		}
-		function card(l,i){
-			const enabled=state.settings.enabled&&l.enabled&&state.accounts.some(a=>a.id===l.account&&a.enabled);
+		function card(l,i,enabled){
 			const ok=enabled&&!!l.ip&&l.internet==='ok',isAuth=!!l.ip&&l.status==='authenticated';
 			const stateText=!enabled?'已停用':!l.ip?'无 IP':pending.has(l.id)?'检查中':l.status==='conflict'?'账号不符':ok?'在线':l.internet==='failed'?'外网异常':common.statusText(l.status);
-			const title=state.lines.length===2&&state.lines.filter(x=>x.type==='wan').length===1?
-				(l.type==='wan'?'主线路':'副线路'):l.id;
 			const head=box('linehead',box('iface',icon(l.type==='wan'?'port':'layers')),
-				box('lead',box('cn-row',label('cn-title',title),label('ifname',title===l.id?l.dev:l.id)),
+				box('lead',box('cn-row',label('cn-title',l.id),label('ifname',l.dev!==l.id?l.dev:'')),
 					box('meta',label('',l.account||'未绑定'),label('sep','·'),label('',l.ip||'无 IPv4'))),
 				label('state '+(!enabled?'off':ok&&l.status!=='conflict'?'':'warn'),stateText));
 			const rx=metric('down','下载','Mbps'),tx=metric('up','上传','Mbps'),ping=metric('pulse','延迟','ms');
@@ -223,9 +267,9 @@ return view.extend({
 			const canvas=svg('svg',{role:'img'}),tip=box('tipbox');tip.hidden=true;
 			const graph=box('trend',canvas,tip,box('ticks','60 秒前',label('','下载趋势'),'现在'));
 			graph.addEventListener('pointermove',e=>{
-				const r=canvas.getBoundingClientRect();cursor=(e.clientX-r.left)/r.width;draw();
+				const r=canvas.getBoundingClientRect();cursor=(e.clientX-r.left)/r.width;scheduleDraw();
 			});
-			graph.addEventListener('pointerleave',()=>{cursor=null;draw()});
+			graph.addEventListener('pointerleave',()=>{cursor=null;scheduleDraw()});
 			const check=(pass,txt)=>label('',icon(pass?'ok':'bad',pass?'good':''),txt);
 			const health=box('health',check(enabled&&isAuth,enabled?(l.ip?common.statusText(l.status):'等待地址'):'停用'),
 				check(ok,enabled&&l.ip?common.statusText(l.internet):'未探测'),label('','分流比例 '+share(l)));
@@ -236,9 +280,27 @@ return view.extend({
 			retry.title='检查当前会话，仅在门户要求认证时提交登录';
 			const menu=button('',()=>more(l,refresh),'more');menu.setAttribute('aria-label',l.id+' 更多操作');
 			const actions=box('lineactions',retry,button('诊断',()=>diagnose(l),'diag'),menu);
-			const el=box('cbi-section block',head,box('rates',rx,tx,ping),graph,health,actions);
+			const el=box('cbi-section block',head,box('rates',rx,tx,ping),graph);
+			el.dataset.line=l.id;
+			if(compact){
+				const toggle=button('',()=>{
+					if(expanded.has(l.id))expanded.delete(l.id);
+					else expanded.add(l.id);
+					update();
+				},'right');
+				toggle.classList.add('cn-toggle');
+				function update(){
+					const open=expanded.has(l.id);
+					toggle.setAttribute('aria-expanded',String(open));
+					toggle.setAttribute('aria-label',(open?'收起':'展开')+' '+l.id+' 的线路操作');
+					health.hidden=actions.hidden=!open;
+				}
+				update();
+				el.append(toggle);
+			}
+			el.append(health,actions);
 			el.style.setProperty('--series',tone(i));
-			return {l,el,rx,tx,canvas,tip};
+			return {l,el,enabled,rx,tx,canvas,tip};
 		}
 
 		function sectionTitle(title,sub,action,dest){
@@ -291,14 +353,18 @@ return view.extend({
 		}
 		function renderState(){
 			const accounts=state.accounts||[],lines=state.lines;
-			const active=lines.filter(l=>l.enabled&&accounts.some(a=>a.enabled&&a.id===l.account)&&state.settings.enabled);
-			const online=active.filter(l=>l.ip&&l.internet==='ok').length;
-			const counts=accounts.map(a=>active.filter(l=>l.ip&&l.account===a.id&&l.status==='authenticated').length);
-			const logged=counts.filter(Boolean).length,total=counts.reduce((s,n)=>s+n,0);
+			const enabledAccounts=new Set(accounts.filter(a=>a.enabled).map(a=>a.id));
+			const active=new Set(lines.filter(l=>l.enabled&&enabledAccounts.has(l.account)&&state.settings.enabled));
+			const isOnline=l=>active.has(l)&&l.ip&&l.internet==='ok'&&l.status!=='conflict';
+			const online=lines.filter(isOnline).length;
+			const byAccount=new Map(accounts.map(a=>[a.id,[]]));
+			for(const l of lines)byAccount.get(l.account)?.push(l);
+			const counts=accounts.map(a=>byAccount.get(a.id).filter(l=>active.has(l)&&l.ip&&l.status==='authenticated').length);
+			const total=counts.reduce((s,n)=>s+n,0);
 			const enabled=state.settings.enabled;
-			const status=!enabled?'插件已停用':!state.keepers?'保活进程未运行':online+' / '+active.length+' 条线路在线';
-			summary.replaceChildren(label('state '+(enabled&&online&&state.keepers&&online===active.length?'':'warn'),status),
-				label('meta',logged+' 个账号 · '+total+' 个已认证会话'));
+			const status=!enabled?'插件已停用':!active.size?'暂无启用线路':!state.keepers?'保活进程未运行':online+' / '+active.size+' 条线路在线';
+			summary.replaceChildren(label('state '+(enabled&&online&&state.keepers&&online===active.size?'':'warn'),status),
+				label('meta',accounts.length+' 个账号 · '+lines.length+' 条线路 · '+total+' 个已认证会话'));
 			for(const l of lines){
 				const p=pending.get(l.id);
 				if(!p)continue;
@@ -309,11 +375,38 @@ return view.extend({
 					pending.delete(l.id);ui.addNotification(null,node('p','',l.id+' 检查尚未确认，请查看运行日志'),'warning');
 				}
 			}
-			cards=lines.map(card);
+			// 切换筛选条件不改变布局或全局统计。轮询时保留筛选、展开和焦点。
+			const ids=[...new Set([...byAccount.keys(),...lines.map(l=>l.account).filter(Boolean)])];
+			if(owner.length!==ids.length+1||ids.some((id,i)=>owner.options[i+1].value!==id)){
+				const previous=owner.value;
+				owner.length=1;
+				ids.forEach(id=>owner.add(new Option(id,id)));
+				if(ids.includes(previous))owner.value=previous;
+			}
+			owner.hidden=ids.length<2&&!owner.value;
+			toolbar.hidden=!lines.length;
+			compact=layout.value==='list'||(layout.value==='auto'&&lines.length>=4);
+			grid.classList.toggle('compact',compact);
+			const focused=document.activeElement;
+			const row=grid.contains(focused)&&focused.closest('[data-line]');
+			const index=row?[...row.querySelectorAll('button')].indexOf(focused):-1;
+			cursor=null;
+			cards=[];
+			lines.forEach((l,i)=>{
+				if(owner.value&&owner.value!==l.account)return;
+				const group=!active.has(l)?'off':isOnline(l)?'online':'attention';
+				if(healthFilter.value&&healthFilter.value!==group)return;
+				cards.push(card(l,i,active.has(l)));
+			});
+			result.textContent=owner.value||healthFilter.value?'显示 '+cards.length+' / '+lines.length+' 条线路':'';
 			grid.replaceChildren(...cards.map(c=>c.el));
-			if(!cards.length)grid.append(box('cn-note','尚未配置线路。请先添加账号，再创建线路。'));
+			if(index>=0)cards.find(c=>c.l.id===row.dataset.line)?.el.querySelectorAll('button')[index]?.focus({preventScroll:true});
+			if(!lines.length)grid.append(box('cn-note',accounts.length?'尚未配置线路，请添加线路。':'尚未配置线路。请先添加账号，再创建线路。'));
+			else if(!cards.length)grid.append(box('cn-note','没有符合条件的线路。',button('清除筛选',()=>{
+				owner.value=healthFilter.value='';filterLines();
+			})));
 			info.replaceChildren(...accounts.map((a,i)=>{
-				const mine=lines.filter(l=>l.account===a.id),l=mine.find(x=>x.puser)||{};
+				const mine=byAccount.get(a.id),l=mine.find(x=>x.puser)||{};
 				return details([['账号',a.id],['绑定线路',mine.map(x=>x.id).join('、')],['本机认证会话',String(counts[i])],
 					['姓名',l.pname],['用户组',l.pgroup],['余额',l.pfee]]);
 			}));
@@ -327,11 +420,7 @@ return view.extend({
 				const next=await common.getStatus();
 				if(!Array.isArray(next?.lines))throw new Error('状态响应不完整');
 				error.hidden=true;
-				// Avoid replacing focused controls while a keyboard user is interacting.
-				const old=root.contains(document.activeElement)?document.activeElement:null;
-				const focus=old?[...grid.querySelectorAll('button')].indexOf(old):-1;
 				state=next;renderState();
-				if(focus>=0)grid.querySelectorAll('button')[focus]?.focus({preventScroll:true});
 				recent();
 			}catch(e){error.hidden=false;error.textContent='更新失败，保留上次数据。'+e.message}
 			finally{refreshing=false}

@@ -17,7 +17,7 @@
 #cn-overview .cnicon{width:16px;height:16px;flex:none;vertical-align:middle}
 #cn-overview .tipbox{color:CanvasText!important;background:Canvas!important;z-index:1}
 #cn-overview [hidden]{display:none!important}
-#cn-overview .statebar{margin-top:0!important}
+#cn-overview .statebar{margin:0!important}
 #cn-overview .cn-note{padding:12px;font-size:13px}
 #cn-overview .block.cbi-section{margin:0;overflow:visible;padding:19px 20px 16px}
 #cn-overview .activity time{font-size:12px;opacity:.76}
@@ -31,9 +31,9 @@
 #cn-overview .cn-sub .table{width:100%}
 #cn-overview :is(.cbi-section,.cn-row,.bar){min-width:0}
 #cn-overview .health .good{color:var(--ok)}
-#cn-overview .dashboard{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;padding:17px 0 3px}
+#cn-overview .dashboard{margin:0;display:grid;grid-template-columns:repeat(auto-fit,minmax(min(324px,100%),1fr));gap:16px;padding:17px 0 3px}
 #cn-overview .block{min-width:0;border:1px solid var(--rule);border-radius:12px;padding:19px 20px 16px;box-shadow:0 2px 5px rgba(31,44,55,.035)}
-#cn-overview .dashboard.lower{padding-top:13px}
+#cn-overview .dashboard.lower{padding-top:13px;align-items:start}
 #cn-overview .linehead{display:flex;align-items:center;gap:11px}
 #cn-overview .lead{flex:1;min-width:0}
 #cn-overview .linehead .cn-title{font-size:17px}
@@ -97,7 +97,7 @@
 #cn-overview .trend svg{height:65px}
 #cn-overview .health{padding:12px 0}
 #cn-overview .lineactions{padding-top:12px}
-#cn-overview .statebar .meta{display:none}
+#cn-overview .statebar .meta{border:0;padding:0;margin:0}
 #cn-overview h1{font-size:19px}
 #cn-overview .headcmd .cn-btn{padding:5px 8px}
 }
@@ -136,3 +136,63 @@
 #cn-overview .linehead .state:not(.warn):not(.off){color:inherit}
 #cn-overview .linehead .state:not(.warn):not(.off)::before{background:var(--ok)}
 #cn-overview .linehead .state:not(.warn):not(.off){background:color-mix(in srgb,var(--ok) 11%,transparent)}
+
+/* 总览筛选只作用于线路区，页首与流量分布始终统计全局。 */
+#cn-overview .cn-tools{margin:12px 0 0;gap:6px 12px}
+#cn-overview .cn-tools select{color:inherit;width:auto;min-width:0;max-width:15em;margin:0;font-size:13px}
+#cn-overview .cn-tools .filters{max-width:100%}
+#cn-overview .cn-note button{margin-inline-start:8px}
+#cn-overview .dashboard>.cn-note{grid-column:1/-1}
+#cn-overview .dashboard:not(.lower)>.block{display:flex;flex-direction:column}
+#cn-overview .dashboard:not(.lower) .health{margin-top:auto}
+#cn-overview .dashboard.compact{grid-template-columns:minmax(0,1fr);gap:8px;padding-top:12px}
+#cn-overview .dashboard.compact>.block{
+	display:grid;align-items:center;
+	grid-template-columns:minmax(265px,1fr) minmax(130px,1fr) minmax(310px,1.1fr) 34px;
+	grid-template-areas:"head chart rates toggle" "health health actions actions";
+	column-gap:22px;padding:13px 16px;
+}
+#cn-overview .compact .linehead{grid-area:head;gap:9px}
+#cn-overview .compact .linehead .ifname{display:none}
+#cn-overview .compact .linehead .meta{display:flex;gap:5px}
+#cn-overview .compact .linehead .meta .sep{display:inline}
+#cn-overview .compact .trend{grid-area:chart;min-width:0}
+#cn-overview .compact .trend svg{height:44px}
+#cn-overview .compact .ticks{display:none}
+#cn-overview .compact .rates{grid-area:rates;margin:0;grid-template-columns:1fr 1fr .74fr}
+#cn-overview .compact .rates b{font-size:19px;letter-spacing:-.35px}
+#cn-overview .compact .rates small{width:auto;font-size:11px}
+#cn-overview .compact .health{grid-area:health;padding:14px 0 0;margin:auto 0;gap:12px}
+#cn-overview .compact .health span:last-child{margin:0}
+#cn-overview .compact .lineactions{grid-area:actions;border:0;padding-top:14px}
+#cn-overview .compact .cn-toggle{grid-area:toggle;background:var(--soft);color:inherit;border:1px solid var(--rule);padding:0;width:34px;height:34px}
+#cn-overview .compact .cn-toggle:hover{background:var(--rule)}
+#cn-overview .compact .cn-toggle svg{transform:rotate(90deg)}
+#cn-overview .compact .cn-toggle[aria-expanded=true] svg{transform:rotate(-90deg)}
+@container(max-width:880px){
+	#cn-overview .dashboard.compact>.block{
+		grid-template-columns:minmax(0,1fr) minmax(0,1fr) 34px;
+		grid-template-areas:"head head toggle" "chart rates rates" "health actions actions";
+		column-gap:14px;padding:13px;
+	}
+	#cn-overview .compact .rates,#cn-overview .compact .trend{margin-top:12px}
+	#cn-overview .compact .linehead .ifname{display:inline}
+}
+@container(max-width:600px){
+	#cn-overview .statebar>.cn-row{display:grid;gap:3px}
+	#cn-overview .cn-tools .filters{display:grid;width:100%;grid-auto-columns:minmax(0,1fr);grid-auto-flow:column;gap:5px}
+	#cn-overview .cn-tools select{width:100%;max-width:100%;font-size:12px;padding-inline:5px 17px}
+	#cn-overview .dashboard.compact>.block{
+		grid-template-columns:minmax(0,1fr) 34px;
+		grid-template-areas:"head toggle" "rates rates" "chart chart" "health health" "actions actions";
+		column-gap:8px;
+	}
+	#cn-overview .compact .linehead .ifname{display:none}
+	#cn-overview .compact .linehead .iface{display:none}
+	#cn-overview .compact .trend{margin-top:5px}
+	#cn-overview .compact .trend svg{height:34px}
+	#cn-overview .compact .rates{grid-template-columns:1fr 1fr auto;margin-top:8px}
+	#cn-overview .compact .rates b{font-size:17px}
+	#cn-overview .compact .rates .ratevalue{padding:0}
+	#cn-overview .compact .health{gap:7px}
+}

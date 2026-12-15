@@ -181,9 +181,9 @@ return view.extend({
 			accounts.forEach(function (a) {
 				var sid = a['.name'];
 				var owned = linesOf(sid);
-				var active = (st.lines || []).filter(function(l) {
-					return l.enabled && l.account === sid && l.status === 'authenticated';
-				}).length;
+				var active = st.settings?.enabled && acctRuntime(sid)?.enabled
+					? (st.lines || []).filter(l => l.enabled && l.ip && l.account === sid && l.status === 'authenticated').length
+					: 0;
 				var names = owned.map(l => l['.name']).join('、') || '未绑定';
 				var addLineBtn=E('button',{type:'button',class:'cbi-button'},['添加线路']);
 				addLineBtn.addEventListener('click',()=>openLine('',true,sid));
@@ -210,7 +210,7 @@ return view.extend({
 				acctBody.appendChild(E('tr', { 'class': 'tr' }, [
 					E('td', { 'class': 'td' }, [ sid ]),
 					E('td', { 'class': 'td' }, [ enabled ]),
-					E('td', { 'class': 'td' }, [ names, E('br'), E('small',{},['已认证 '+active+' / 2']) ]),
+					E('td', { 'class': 'td' }, [ names, E('br'), E('small',{},['绑定 '+owned.length+' 条 · 已认证 '+active+' 个会话']) ]),
 					E('td', { 'class': 'td' }, [ credState(sid) ]),
 					E('td', { 'class': 'td cbi-section-actions' }, [ credBtn, ' ', addLineBtn, ' ', delBtn ])
 				]));
@@ -355,9 +355,6 @@ return view.extend({
 					'type': 'checkbox', 'checked': (l.enabled !== '0') ? 'checked' : null
 				});
 				enabled.addEventListener('change', function () {
-					if(enabled.checked && linesOf(l.account).filter(x=>x['.name']!==sid && x.enabled!=='0').length>=2){
-						notify('此账号已有两条启用线路，同时认证可能超出登录上限。','warning');
-					}
 					uci.set('campnet', sid, 'enabled', enabled.checked ? '1' : '0');
 				});
 
@@ -468,7 +465,7 @@ return view.extend({
 
 			var body = E('div', { 'class': 'cbi-section' }, [
 				rowEl('启用线路','停用会退出线路编排，账号配置仍保留。',enableLine),
-				rowEl('归属账号','一个账号可同时登录两条线路。',accSel),
+				rowEl('归属账号','可复用已有账号，每条线路独立认证。',accSel),
 				rowEl('自动保活','关闭后继续探测，需手动提交登录。',autoAuth),
 				rowEl(_('类型'), _('要带宽叠加就用 macvlan（独立设备 + 独立 MAC）。'), typeSel),
 				rowIface,
@@ -494,9 +491,6 @@ return view.extend({
 					return;
 				}
 
-				if(enableLine.checked && linesOf(accSel.value).filter(x=>x['.name']!==sid && x.enabled!=='0').length>=2){
-					notify('此账号已有两条启用线路，同时认证可能超出登录上限。','warning');
-				}
 				if (isNew) {
 					uci.add('campnet', 'line', sid);
 					uci.set('campnet', sid, 'enabled', '1');
@@ -656,7 +650,7 @@ return view.extend({
 		var deep = window.location.hash.slice(1);
 		var wantLine = deep==='lines'||deep==='new-line'||deep.startsWith('line/');
 		var acctPane = E('div', { 'data-tab': 'account', 'data-tab-title': _('账号'), 'data-tab-active': wantLine?'false':'true' }, [
-			sectionEl(_('账号'), _('同一个账号可以同时登录两条线路。修改登录信息会影响该账号绑定的所有线路。'), [
+			sectionEl(_('账号'), _('一个账号可绑定多条线路，并发登录数由校园网决定。修改登录信息会影响该账号绑定的所有线路。'), [
 				E('table', { 'class': 'table cbi-section-table' }, [
 					E('thead', { 'class': 'thead' }, [
 						E('tr', { 'class': 'tr table-titles' }, [
