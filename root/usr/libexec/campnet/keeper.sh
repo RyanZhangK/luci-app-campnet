@@ -64,6 +64,25 @@ sync_bound_route() {
 	fi
 }
 
+# 启动时 netifd 和 mwan3 的事件可能交错，跟踪器已在线但策略仍排除副线路。
+# 仅在连续两轮探针成功且状态矛盾时重载这一条成员规则，每次异常最多一次。
+reconcile_member() {
+	local iface="$1" addr="$2" key
+	case "$iface" in campnet_*) ;; *) return 0 ;; esac
+	key="$iface:$addr"
+	if [ -z "$addr" ] || [ "$INTERNET" != ok ] ||
+	   [ "$(cat "/var/run/mwan3track/$iface/STATUS" 2>/dev/null)" != online ] ||
+	   [ "$(cat "/var/run/mwan3/iface_state/$iface" 2>/dev/null)" != offline ]; then
+		PENDING_MEMBER=""
+		return 0
+	fi
+	[ "$PENDING_MEMBER" != "done:$key" ] || return 0
+	if [ "$PENDING_MEMBER" != "$key" ]; then PENDING_MEMBER="$key"; return 0; fi
+	PENDING_MEMBER="done:$key"
+	log WARN "keeper[$LINE] 探针与跟踪器均在线，刷新 mwan3 副线路策略"
+	mwan3 ifup "$iface" >/dev/null 2>&1 || log WARN "keeper[$LINE] mwan3 副线路刷新失败"
+}
+
 # 分片睡眠：ash 在前台子进程（sleep）运行期间不会执行 trap，整段 sleep 120
 # 会让 procd stop 等满 5s 超时再 SIGKILL。切成 1 秒一片，停止/重启就能秒退。
 nap() {
@@ -87,7 +106,9 @@ while :; do
 
 	dev=$(line_dev "$LINE")
 	sync_bound_route "$dev" "$(dev_ip "$dev")"
+	INTERNET=unknown
 	run_login "$LINE" --keeper
+	reconcile_member "$dev" "$(dev_ip "$dev")"
 
 	nap "${INTERVAL:-$S_CHECK_INTERVAL}"
 done

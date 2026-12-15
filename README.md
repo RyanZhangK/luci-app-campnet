@@ -214,3 +214,5 @@ macvlan 设备名与已有的 mwan3 配置都保持不变。
 在多线路环境中，keeper 从 mwan3 的接口规则识别成员路由表，确认默认网关后为 campnet_ 开头的副接口配置 IPv4 优先级 1998 的运行时规则。规则同时限定本机源 IP 和绑定的输出设备，随保活进程检查和清理。可用 `ip -4 rule show pref 1998` 检查。插件不固定表号。
 
 `campnet status -j` 的 online 统计探针成功线路，authenticated 统计门户身份匹配线路。每条线路新增 internet 和 last_ok 字段，后者是最近一次成功探测的 Unix 时间戳。
+
+当副线路连续两轮外网探测成功、mwan3 跟踪器在线、策略状态仍离线时，keeper 会调用一次 mwan3 ifup 刷新该成员。状态恢复前不会重复刷新。
